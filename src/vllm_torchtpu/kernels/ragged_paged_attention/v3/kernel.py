@@ -1616,6 +1616,9 @@ def get_default_block_sizes(
                 bkv_sz = min(min_bkv_sz_to_peak, max_kv)
                 bq_csz = 1
                 bkv_csz = min(min_bkv_sz_to_peak, max_kv)
+                if tpu_version == 6 and page_size <= 512:
+                    bkv_sz = min(bkv_sz, 4096)
+                    bkv_csz = min(bkv_csz, min(1024, bkv_sz))
             else:
                 bq_sz = min(1024 // num_q_heads_per_kv_head, max_q // 2)
                 bkv_sz = min(1024, max_kv)
