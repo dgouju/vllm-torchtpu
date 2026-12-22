@@ -159,6 +159,21 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
             scale_ndim=self._scale_ndim,
             remote_scatter=remote_scatter,
         )
+        # When HC-SP is active, also build the replicated MoE op sharing the
+        # exact same w1/w2 weights so decode buckets can run without SP collectives.
+        if sequence_parallel:
+            self._moe_replicated, self._moe_replicated_output_complete = build_moe(
+                mesh=mesh,
+                ep_axis=ep_axis,
+                tp_axis=tp_axis,
+                activation=config.hidden_act,
+                sequence_parallel=False,
+                scale_ndim=self._scale_ndim,
+                remote_scatter=False,
+            )
+        else:
+            self._moe_replicated = self._moe
+            self._moe_replicated_output_complete = self._moe_output_complete
 
     def _unsupported(self, hidden_size: int) -> str:
         """Names what this MoE block does not handle, or '' if supported."""
@@ -214,6 +229,7 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
         already_sequence_parallel: bool = False,  # noqa: FBT001, FBT002
         *,
         num_valid_tokens: torch.Tensor | None = None,
+        sequence_parallel: bool | None = None,
     ) -> torch.Tensor:
         """Runs the routed and shared experts on `hidden_states`."""
         if already_sequence_parallel:
@@ -221,6 +237,11 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
                 "qwen4_exp.moe: upstream already_sequence_parallel is not "
                 "supported. Pass sequence_parallel=True at init instead."
             )
+        use_sp = (
+            self._sequence_parallel
+            if sequence_parallel is None
+            else sequence_parallel
+        )
         orig_shape = hidden_states.shape
         x = hidden_states.view(-1, orig_shape[-1])  # [tokens, hidden]
         experts = self.experts.routed_experts
@@ -234,7 +255,9 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
         )
         if num_valid_tokens is not None:
             topk_weights = zero_padded_rows(
-                topk_weights, num_valid_tokens, shard_index=self.tp_rank
+                topk_weights,
+                num_valid_tokens,
+                shard_index=self.tp_rank if use_sp else None,
             )
         if (capture_fn := self.experts_capture_fn) is not None:
             capture_fn(topk_ids)
@@ -246,7 +269,13 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
             w1_scale = experts.w13_weight_scale_inv
             w2_scale = experts.w2_weight_scale_inv
 
-        out = self._moe(
+        moe_op = self._moe if use_sp else self._moe_replicated
+        moe_complete = (
+            self._moe_output_complete
+            if use_sp
+            else self._moe_replicated_output_complete
+        )
+        out = moe_op(
             hidden_states=x,
             topk_weights=topk_weights.to(x.dtype),
             topk_ids=topk_ids,
@@ -260,11 +289,17 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
         shared_expert = self.shared_expert
         assert shared_expert is not None
         shared = shared_expert(x)
-        if not self._moe_output_complete:
+        if self._sequence_parallel:
+            # shared_expert is replicated (disable_tp=True), so it is already complete
+            # on every rank for both use_sp=True and use_sp=False!
+            if not moe_complete:
+                out = tensor_model_parallel_all_reduce(out)
+            return (out + shared).view(orig_shape)
+        if not moe_complete:
             # Both routed and shared outputs are TP partial sums, so add them
             # first and reduce them together in one all-reduce.
             return tensor_model_parallel_all_reduce(out + shared).view(orig_shape)
-        if not self._sequence_parallel and self.tp_size > 1:
+        if self.tp_size > 1:
             # Routed output is already reduced while shared_expert is TP-sharded.
             shared = tensor_model_parallel_all_reduce(shared)
         return (out + shared).view(orig_shape)

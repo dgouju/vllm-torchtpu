@@ -17,19 +17,25 @@ Follows the layer structure of upstream vllm/models/qwen4_exp/nvidia/model.py;
 upstream enables Qwen4Exp only on CUDA and ROCm. Hyper-connections use the
 upstream torch implementation in qwen4_exp.common; the sublayers reuse GDN
 linear attention alongside dedicated TPU attention/QSA, n-gram PLE, and
-tokamax routing-MoE blocks with optional ``--enable-hc-sp`` sequence
-parallelism.
+tokamax routing-MoE blocks with prefill-gated ``--enable-hc-sp`` sequence
+parallelism (decode buckets <= 256 stay on single TP all-reduce, while prefill
+buckets >= 512 shard 4-stream HC across TP ranks).
 """
 
 from __future__ import annotations
 
 from collections import defaultdict
-from typing import TYPE_CHECKING, ClassVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import torch
 from torch import _check as torch_check
 from torch import nn
+from vllm.compilation.backends import set_model_tag
 from vllm.compilation.decorators import support_torch_compile
+from vllm.distributed import (
+    get_tensor_model_parallel_world_size,
+    tensor_model_parallel_all_reduce,
+)
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
     QwenGatedDeltaNetAttention,
@@ -80,6 +86,7 @@ from vllm_torchtpu.additional_config_flags import (
     ATTN_BATCHED_RPA_KEY,
     additional_config_bool,
 )
+from vllm_torchtpu.compilation import bucket_filter
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.qwen4_exp.distributed.sequence_parallel import (
     sp_all_gather,
@@ -100,6 +107,11 @@ if TYPE_CHECKING:
 
     from transformers import Qwen3NextConfig, Qwen4ExpTextConfig
     from vllm.config import VllmConfig
+
+# Minimum token bucket that routes to the HC sequence-parallel graph. Decode
+# buckets (< 512, e.g. 1..256) run replicated with 1 TP all-reduce per sublayer
+# instead of reduce-scatter + all-gather, avoiding ~1.6 ms/step ICI latency tax.
+_HC_SP_MIN_TOKENS = 512
 
 
 def hc_config(vllm_config: VllmConfig) -> HyperConnectionConfig:
@@ -142,6 +154,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
         layer_type: str | None = None,
         enable_ple: bool = True,
         input_is_sharded: bool | None = None,
+        sequence_parallel: bool | None = None,
     ) -> None:
         super().__init__()
         config = cast("Qwen4ExpTextConfig", vllm_config.model_config.hf_text_config)
@@ -151,7 +164,11 @@ class Qwen4ExpDecoderLayer(nn.Module):
             assert layer_types is not None
             layer_type = layer_types[layer_index]
         self.layer_type = layer_type
-        self.sequence_parallel = vllm_config.parallel_config.enable_hc_sp
+        self.sequence_parallel = (
+            vllm_config.parallel_config.enable_hc_sp
+            if sequence_parallel is None
+            else sequence_parallel
+        )
         self.input_is_sharded = (
             self.sequence_parallel if input_is_sharded is None else input_is_sharded
         )
@@ -239,15 +256,18 @@ class Qwen4ExpDecoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         input_ids: torch.Tensor | None,
         num_valid_tokens: torch.Tensor | None = None,
+        *,
+        use_sp: bool | None = None,
     ) -> torch.Tensor:
         num_tokens = positions.shape[-1]
+        sp = self.sequence_parallel if use_sp is None else use_sp
 
         # Step 1: Optional PLE layer.
         if (ple_layer := self.ple) is not None:
             assert self.ple_cache is not None
             if input_ids is None:
                 raise ValueError("Qwen4Exp n-gram PLE needs the input token ids.")
-            if self.input_is_sharded:
+            if sp and self.input_is_sharded:
                 hidden_states = sp_all_gather(hidden_states, num_tokens=num_tokens)
 
             ple_inputs, prev_windows = self.ple_cache.read(hidden_states, input_ids)
@@ -257,7 +277,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
 
         # Step 2.1: HC for attention layer.
         block_input, residuals = self.attn_hyper_connection.mix(hidden_states)
-        if self.sequence_parallel:
+        if sp:
             # On PLE layers, hidden_states is already replicated, so
             # block_input spans all tokens and only residuals are sharded.
             if self.ple is not None:
@@ -277,8 +297,12 @@ class Qwen4ExpDecoderLayer(nn.Module):
             block_output = self.self_attn(
                 positions=positions, hidden_states=block_input
             )
-        if self.sequence_parallel:
+        if sp:
             block_output = sp_reduce_scatter(block_output)
+        elif self.sequence_parallel:
+            # Layer initialized with reduce_results=False for SP compatibility;
+            # on replicated decode buckets perform a single TP all-reduce.
+            block_output = tensor_model_parallel_all_reduce(block_output)
 
         # Step 2.3: HC and attention combine layer.
         hidden_states = self.attn_hyper_connection.combine(block_output, residuals)
@@ -286,7 +310,11 @@ class Qwen4ExpDecoderLayer(nn.Module):
         # Step 3.1: HC for MLP layer.
         block_input, residuals = self.mlp_hyper_connection.mix(hidden_states)
         # Step 3.2: MLP layer.
-        block_output = self.mlp(block_input, num_valid_tokens=num_valid_tokens)
+        block_output = self.mlp(
+            block_input,
+            num_valid_tokens=num_valid_tokens,
+            sequence_parallel=sp,
+        )
         # Step 3.3: HC and MLP combine layer.
         return self.mlp_hyper_connection.combine(block_output, residuals)
 
@@ -306,6 +334,9 @@ class Qwen4ExpModel(nn.Module):
         config = cast("Qwen4ExpTextConfig", vllm_config.model_config.hf_text_config)
         self.hc_count = config.hc_count
         self.sequence_parallel = vllm_config.parallel_config.enable_hc_sp
+        # When Qwen4ExpForCausalLM mounts Qwen4ExpModelSP for large buckets,
+        # self.model serves the replicated decode buckets (use_sp=False).
+        self._prefill_only_sp = False
         # PLE requires replicated tokens, which embed_tokens already outputs, so
         # inputs_embeds stays replicated when layer 0 has PLE (1-indexed) to
         # avoid an immediate all-gather in layer 0.
@@ -359,38 +390,84 @@ class Qwen4ExpModel(nn.Module):
         layer = cast("Qwen4ExpDecoderLayer", self.layers[self._count_layer_idx])
         return layer.self_attn.num_valid_tokens()
 
-    def forward(
+    def _forward_impl(
         self,
         input_ids: torch.Tensor | None,
         positions: torch.Tensor,
         inputs_embeds: torch.Tensor | None = None,
+        *,
+        use_sp: bool,
     ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         if inputs_embeds is None:
             assert input_ids is not None
             inputs_embeds = self.embed_input_ids(input_ids)
-        if self.sequence_parallel:
+        if use_sp:
             # Unify inputs_embeds.shape[0] and positions.shape[-1] in ShapeEnv
             # so sharded lengths match later narrows to positions.shape[-1].
             torch_check(
                 inputs_embeds.shape[0] == positions.shape[-1],
                 lambda: "inputs_embeds and positions token counts must match.",
             )
-        if self.shard_input_embeds:
+        if use_sp and self.shard_input_embeds:
             assert self.tp_rank is not None
             inputs_embeds = sp_shard(inputs_embeds, tp_rank=self.tp_rank)
         hidden_states = inputs_embeds.repeat(1, self.hc_count)
         num_valid_tokens = self._num_valid_tokens()
         for layer in self.layers:
-            hidden_states = layer(positions, hidden_states, input_ids, num_valid_tokens)
+            hidden_states = layer(
+                positions, hidden_states, input_ids, num_valid_tokens, use_sp=use_sp
+            )
         mixed, _ = self.hyper_connection_mixer.mix(hidden_states)
-        if self.sequence_parallel:
+        if use_sp:
             mixed = sp_all_gather(mixed, num_tokens=positions.shape[-1])
         if self._serves_mtp:
-            # The MTP draft starts from the streams before the mix (mtp.py).
-            # They go out as the one aux hidden state, which Eagle3Proposer
-            # hands to an MTP draft in place of the mixed state.
-            return mixed, [hidden_states]
+            # The MTP draft starts from the unsharded streams before the mix (mtp.py).
+            aux = (
+                sp_all_gather(hidden_states, num_tokens=positions.shape[-1])
+                if use_sp
+                else hidden_states
+            )
+            return mixed, [aux]
         return mixed
+
+    def forward(
+        self,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        inputs_embeds: torch.Tensor | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
+        use_sp = False if self._prefill_only_sp else self.sequence_parallel
+        return self._forward_impl(
+            input_ids, positions, inputs_embeds, use_sp=use_sp
+        )
+
+
+@support_torch_compile(
+    dynamic_arg_dims={
+        "input_ids": 0,
+        "positions": 0,
+        "inputs_embeds": 0,
+    }
+)
+class Qwen4ExpModelSP(nn.Module):
+    """Sequence-parallel prefill graph sharing Qwen4ExpModel's weights."""
+
+    _backbone: Any
+
+    def __init__(self, *, vllm_config: VllmConfig, backbone: Qwen4ExpModel) -> None:
+        super().__init__()
+        self.prefix = "backbone_sp"
+        object.__setattr__(self, "_backbone", backbone)
+
+    def forward(
+        self,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        inputs_embeds: torch.Tensor | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
+        return self._backbone._forward_impl(
+            input_ids, positions, inputs_embeds, use_sp=True
+        )
 
 
 def _uses_default_kv_grouping(
@@ -414,22 +491,7 @@ def _best_hybrid_group_size(
     vllm_config: VllmConfig,
     buckets: dict[KVCacheSpec, list[str]],
 ) -> int:
-    """Returns the candidate group size minimizing per-request layer-blocks.
-
-    vLLM's default hybrid planner picks ``max_layers`` whenever
-    ``max_layers < 1.5 * min_layers``, ignoring which bucket grows with
-    sequence length. On Qwen4Exp at K=3 (37 Mamba + 26 FullAttention), that
-    pads the O(seq_len) FullAttention group to 37 layers instead of keeping it
-    unpadded at 26 layers and splitting O(1) Mamba into two groups.
-
-    Each FullAttention bucket stays unsplit (``group_size >= len(layers)``) so
-    layers sharing a spec (such as QSA's main and index caches) stay on one
-    block table. Distinct FullAttention specs with equal padded page size land
-    in separate groups, which ``_check_qsa_caches_share_a_group`` rejects for a
-    QSA layer's main and index caches. Watchpoint: if PLEStateCache ever stops
-    sharing GDN's MambaSpec (for example via ``tp_replicated=True``), PLE
-    becomes a 1-layer bucket.
-    """
+    """Returns the candidate group size minimizing per-request layer-blocks."""
     bucket_costs = [
         (
             len(layers),
@@ -460,11 +522,7 @@ def _best_hybrid_group_size(
 
 
 def _check_qsa_caches_share_a_group(groups: list[KVCacheGroupSpec]) -> None:
-    """Rejects groups that separate a QSA layer's main and index caches.
-
-    ``Qwen4ExpQSA`` addresses its index cache through the main cache's block
-    table, so both caches of a layer must sit in one KV cache group.
-    """
+    """Rejects groups that separate a QSA layer's main and index caches."""
     group_of = {
         name: idx for idx, group in enumerate(groups) for name in group.layer_names
     }
@@ -511,6 +569,28 @@ class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid, SupportsKVCacheGro
         self.model = Qwen4ExpModel(
             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
         )
+        self.model_sp: Qwen4ExpModelSP | None = None
+        tp_size = get_tensor_model_parallel_world_size()
+        if vllm_config.parallel_config.enable_hc_sp and tp_size > 1:
+            self.model._prefill_only_sp = True
+            self.model_sp = Qwen4ExpModelSP(
+                vllm_config=vllm_config, backbone=self.model
+            )
+            model_rep, model_sp = self.model, self.model_sp
+
+            def _route(size: int) -> object:
+                if size >= _HC_SP_MIN_TOKENS and size % tp_size == 0:
+                    return model_sp
+                return model_rep
+
+            bucket_filter.assign(_route, [model_rep, model_sp])
+            init_logger(__name__).info_once(
+                "Qwen4Exp prefill-gated HC-SP active: buckets >= %d (divisible by TP=%d) "
+                "route to backbone_sp; decode buckets < %d use replicated TP all-reduce.",
+                _HC_SP_MIN_TOKENS,
+                tp_size,
+                _HC_SP_MIN_TOKENS,
+            )
         self.lm_head = ParallelLMHead(
             config.vocab_size,
             config.hidden_size,
@@ -530,7 +610,18 @@ class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid, SupportsKVCacheGro
     ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         if intermediate_tensors is not None:
             raise NotImplementedError("Qwen4Exp on TPU does not support PP")
-        return self.model(input_ids, positions, inputs_embeds)
+        if self.model_sp is None:
+            return self.model(input_ids, positions, inputs_embeds)
+        size = (
+            input_ids.shape[0]
+            if input_ids is not None
+            else cast("torch.Tensor", inputs_embeds).shape[0]
+        )
+        if bucket_filter.module_serves(self.model_sp, size):
+            with bucket_filter.serving(self.model_sp), set_model_tag("backbone_sp"):
+                return self.model_sp(input_ids, positions, inputs_embeds)
+        with bucket_filter.serving(self.model):
+            return self.model(input_ids, positions, inputs_embeds)
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         return self.logits_processor(self.lm_head, hidden_states)

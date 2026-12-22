@@ -127,6 +127,7 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
                     prefix=maybe_prefix(prefix, "layers.0"),
                     layer_type="indexed_attention",
                     enable_ple=False,
+                    sequence_parallel=False,
                 )
             ]
         )
