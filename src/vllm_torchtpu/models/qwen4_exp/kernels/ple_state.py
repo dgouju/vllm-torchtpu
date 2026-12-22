@@ -239,6 +239,221 @@ def _pallas_ple_fused_read(
     return win_2d.reshape(B, *window_shape), context
 
 
+def _encode_ctx_block_u32(ctx_rows: jax.Array) -> jax.Array:
+    N = ctx_rows.shape[0]
+    ctx_bits = lax.bitcast_convert_type(ctx_rows, jnp.uint32)
+    ctx_nibs = jnp.stack(
+        [
+            ((ctx_bits >> (_NIBBLE_BITS * k)) & 0xF).astype(jnp.float8_e4m3fn)
+            for k in range(8)
+        ],
+        axis=1,
+    ).reshape(N, -1)
+    ctx_u8 = lax.bitcast_convert_type(ctx_nibs, jnp.uint8).astype(jnp.uint32)
+    ctx_row_u32 = jnp.pad(ctx_u8, ((0, 0), (0, 256 - ctx_u8.shape[1])))[:, None, :]
+    return jnp.pad(ctx_row_u32, ((0, 0), (0, 7), (0, 0)))
+
+
+def _pallas_ple_fused_write_decode(
+    pool: jax.Array,
+    prev_windows: jax.Array,
+    conv_input: jax.Array,
+    ctx_rows: jax.Array,
+    order: jax.Array,
+    blocks: jax.Array,
+    starts: jax.Array,
+    num_valid: jax.Array,
+    *,
+    pages_per_block: int,
+    unique_blocks: bool,
+) -> jax.Array:
+    """Decode-step fused Pallas write reading prev_windows[req, 1:] + conv_input[start]
+    directly via async DMA for valid requests only (eliminates 37.7 MB gather_fusion).
+    """
+    num_reqs, win_len, channels = prev_windows.shape
+    num_tokens = conv_input.shape[0]
+    page_size = pool.shape[1]
+    rows_per_step = channels // 1024  # 8 for channels=8192
+    plane_rows = win_len * rows_per_step
+    hist_rows = (win_len - 1) * rows_per_step
+    win_rows_total = plane_rows * 4
+    rows_to_write = win_rows_total + 8
+
+    prev_2d = prev_windows.reshape(num_reqs, plane_rows, 1024)
+    conv_2d = conv_input.astype(prev_windows.dtype).reshape(
+        num_tokens, rows_per_step, 1024
+    )
+    ctx_block_u32 = _encode_ctx_block_u32(ctx_rows)
+    safe_starts = jnp.clip(starts, 0, num_tokens - 1).astype(jnp.int32)
+
+    def kernel(
+        order_ref,
+        blocks_ref,
+        starts_ref,
+        num_valid_ref,
+        prev_hbm_ref,
+        conv_hbm_ref,
+        ctx_hbm_ref,
+        pool_hbm_ref,
+        out_pool_hbm_ref,
+        win_vmem_x2,
+        ctx_vmem_x2,
+        out_vmem_x2,
+        sems,
+    ):
+        del pool_hbm_ref
+        flat_pool = out_pool_hbm_ref.reshape(
+            out_pool_hbm_ref.shape[0] * page_size, 1, 4, 256
+        )
+        n_val = num_valid_ref[0]
+
+        def start_read(step, buf):
+            idx = order_ref[step]
+            st = starts_ref[idx]
+            pltpu.make_async_copy(
+                prev_hbm_ref.at[idx, pl.ds(rows_per_step, hist_rows)],
+                win_vmem_x2.at[buf, pl.ds(0, hist_rows)],
+                sems.at[0, buf],
+            ).start()
+            pltpu.make_async_copy(
+                conv_hbm_ref.at[st],
+                win_vmem_x2.at[buf, pl.ds(hist_rows, rows_per_step)],
+                sems.at[3, buf],
+            ).start()
+            pltpu.make_async_copy(
+                ctx_hbm_ref.at[idx], ctx_vmem_x2.at[buf], sems.at[1, buf]
+            ).start()
+
+        def wait_read(step, buf):
+            idx = order_ref[step]
+            st = starts_ref[idx]
+            pltpu.make_async_copy(
+                prev_hbm_ref.at[idx, pl.ds(rows_per_step, hist_rows)],
+                win_vmem_x2.at[buf, pl.ds(0, hist_rows)],
+                sems.at[0, buf],
+            ).wait()
+            pltpu.make_async_copy(
+                conv_hbm_ref.at[st],
+                win_vmem_x2.at[buf, pl.ds(hist_rows, rows_per_step)],
+                sems.at[3, buf],
+            ).wait()
+            pltpu.make_async_copy(
+                ctx_hbm_ref.at[idx], ctx_vmem_x2.at[buf], sems.at[1, buf]
+            ).wait()
+
+        def start_write(step, buf):
+            idx = order_ref[step]
+            blk = blocks_ref[idx]
+            dst_row = blk * (pages_per_block * page_size)
+            pltpu.make_async_copy(
+                out_vmem_x2.at[buf],
+                flat_pool.at[pl.ds(dst_row, rows_to_write)],
+                sems.at[2, buf],
+            ).start()
+
+        def wait_write(step, buf):
+            idx = order_ref[step]
+            blk = blocks_ref[idx]
+            dst_row = blk * (pages_per_block * page_size)
+            pltpu.make_async_copy(
+                out_vmem_x2.at[buf],
+                flat_pool.at[pl.ds(dst_row, rows_to_write)],
+                sems.at[2, buf],
+            ).wait()
+
+        def _nib_to_fp8_u32(n):
+            fb = pltpu.bitcast(n.astype(jnp.float32), jnp.uint32)
+            return jnp.where(
+                n == 0, jnp.uint32(0), (fb - jnp.uint32(0x3C000000)) >> 20
+            )
+
+        @pl.when(n_val > 0)
+        def _run():
+            start_read(0, 0)
+
+            @pl.loop(0, n_val, unroll=False)
+            def _body(step):
+                buf = step & 1
+                next_buf = buf ^ 1
+
+                @pl.when(step + 1 < n_val)
+                def _prefetch():
+                    start_read(step + 1, next_buf)
+
+                wait_read(step, buf)
+
+                if unique_blocks:
+
+                    @pl.when(step >= 2)
+                    def _wait_same():
+                        wait_write(step - 2, buf)
+
+                w_u16 = pltpu.bitcast(win_vmem_x2[buf], jnp.uint16).astype(jnp.uint32)
+                p0 = w_u16[:, 0:256]
+                p1 = w_u16[:, 256:512]
+                p2 = w_u16[:, 512:768]
+                p3 = w_u16[:, 768:1024]
+                out_u32 = (
+                    out_vmem_x2.bitcast(jnp.uint32)
+                    .at[buf]
+                    .reshape(rows_to_write, 256)
+                )
+                for k in range(4):
+                    sh = 4 * k
+                    b0 = _nib_to_fp8_u32((p0 >> sh) & 0xF)
+                    b1 = _nib_to_fp8_u32((p1 >> sh) & 0xF)
+                    b2 = _nib_to_fp8_u32((p2 >> sh) & 0xF)
+                    b3 = _nib_to_fp8_u32((p3 >> sh) & 0xF)
+                    out_u32[pl.ds(k * plane_rows, plane_rows), :] = (
+                        b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+                    )
+                out_u32[pl.ds(win_rows_total, 8), :] = ctx_vmem_x2[buf]
+
+                if not unique_blocks:
+
+                    @pl.when(step >= 1)
+                    def _wait_prev():
+                        wait_write(step - 1, next_buf)
+
+                start_write(step, buf)
+
+            wait_write(n_val - 1, (n_val - 1) & 1)
+            if unique_blocks:
+
+                @pl.when(n_val >= 2)
+                def _wait_penult():
+                    wait_write(n_val - 2, (n_val - 2) & 1)
+
+    return pl.pallas_call(
+        kernel,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=4,
+            in_specs=[
+                pl.BlockSpec(memory_space=pltpu.HBM),
+                pl.BlockSpec(memory_space=pltpu.HBM),
+                pl.BlockSpec(memory_space=pltpu.HBM),
+                pl.BlockSpec(memory_space=pltpu.HBM),
+            ],
+            out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
+            grid=(1,),
+            scratch_shapes=[
+                pltpu.VMEM((2, plane_rows, 1024), jnp.bfloat16),
+                pltpu.VMEM((2, 8, 256), jnp.uint32),
+                pltpu.VMEM((2, rows_to_write, 1, 4, 256), jnp.float8_e4m3fn),
+                pltpu.SemaphoreType.DMA((4, 2)),
+            ],
+        ),
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("arbitrary",),
+            disable_bounds_checks=True,
+            disable_semaphore_checks=True,
+        ),
+        out_shape=jax.ShapeDtypeStruct(shape=pool.shape, dtype=pool.dtype),
+        input_output_aliases={7: 0},
+        name=f"ple_state_fused_write_dec_r{rows_to_write}",
+    )(order, blocks, safe_starts, num_valid, prev_2d, conv_2d, ctx_block_u32, pool)
+
+
 def _pallas_ple_fused_write(
     pool: jax.Array,
     win_rows: jax.Array,
@@ -257,18 +472,7 @@ def _pallas_ple_fused_write(
     win_rows_total = plane_rows * 4
     rows_to_write = win_rows_total + 8
     win_2d = win_rows.reshape(N, plane_rows, 1024)
-
-    ctx_bits = lax.bitcast_convert_type(ctx_rows, jnp.uint32)
-    ctx_nibs = jnp.stack(
-        [
-            ((ctx_bits >> (_NIBBLE_BITS * k)) & 0xF).astype(jnp.float8_e4m3fn)
-            for k in range(8)
-        ],
-        axis=1,
-    ).reshape(N, -1)
-    ctx_u8 = lax.bitcast_convert_type(ctx_nibs, jnp.uint8).astype(jnp.uint32)
-    ctx_row_u32 = jnp.pad(ctx_u8, ((0, 0), (0, 256 - ctx_u8.shape[1])))[:, None, :]
-    ctx_block_u32 = jnp.pad(ctx_row_u32, ((0, 0), (0, 7), (0, 0)))
+    ctx_block_u32 = _encode_ctx_block_u32(ctx_rows)
 
     def kernel(
         order_ref,
@@ -349,6 +553,7 @@ def _pallas_ple_fused_write(
                 wait_read(step, buf)
 
                 if unique_blocks:
+
                     @pl.when(step >= 2)
                     def _wait_same():
                         wait_write(step - 2, buf)
@@ -375,6 +580,7 @@ def _pallas_ple_fused_write(
                 out_u32[pl.ds(win_rows_total, 8), :] = ctx_vmem_x2[buf]
 
                 if not unique_blocks:
+
                     @pl.when(step >= 1)
                     def _wait_prev():
                         wait_write(step - 1, next_buf)
@@ -383,6 +589,7 @@ def _pallas_ple_fused_write(
 
             wait_write(n_val - 1, (n_val - 1) & 1)
             if unique_blocks:
+
                 @pl.when(n_val >= 2)
                 def _wait_penult():
                     wait_write(n_val - 2, (n_val - 2) & 1)
@@ -535,21 +742,8 @@ def write_states(
 
         req_ids = jnp.arange(total_entries, dtype=jnp.int32) % num_reqs
         starts = query_start_loc[req_ids]
-        win_len = prev_windows.shape[1]
+        win_len, channels = window_shape
         num_tokens = conv_input.shape[0]
-
-        w_src = (
-            flat_ends[:, None]
-            - win_len
-            + jnp.arange(win_len, dtype=jnp.int32)[None, :]
-        )
-        w_tok_idx = jnp.clip(starts[:, None] + w_src, 0, num_tokens - 1)
-        w_hist_idx = jnp.clip(win_len + w_src, 0, win_len - 1)
-        win_rows = jnp.where(
-            (w_src >= 0)[..., None],
-            conv_input[w_tok_idx].astype(prev_windows.dtype),
-            prev_windows[req_ids[:, None], w_hist_idx],
-        )
 
         t_src = (
             flat_ends[:, None]
@@ -563,16 +757,64 @@ def write_states(
             token_ids[t_tok_idx].astype(prev_context.dtype),
             prev_context[req_ids[:, None], t_hist_idx],
         )
-        return _pallas_ple_fused_write(
-            pool,
-            win_rows,
-            ctx_rows,
-            order,
-            flat_blocks,
-            num_valid,
-            pages_per_block=pages_per_block,
-            unique_blocks=unique_blocks,
+
+        def _general_write(p: jax.Array) -> jax.Array:
+            w_src = (
+                flat_ends[:, None]
+                - win_len
+                + jnp.arange(win_len, dtype=jnp.int32)[None, :]
+            )
+            w_tok_idx = jnp.clip(starts[:, None] + w_src, 0, num_tokens - 1)
+            w_hist_idx = jnp.clip(win_len + w_src, 0, win_len - 1)
+            win_rows = jnp.where(
+                (w_src >= 0)[..., None],
+                conv_input[w_tok_idx].astype(prev_windows.dtype),
+                prev_windows[req_ids[:, None], w_hist_idx],
+            )
+            return _pallas_ple_fused_write(
+                p,
+                win_rows,
+                ctx_rows,
+                order,
+                flat_blocks,
+                num_valid,
+                pages_per_block=pages_per_block,
+                unique_blocks=unique_blocks,
+            )
+
+        # Decode fast path: when slots == 1, channels is a multiple of 8*1024 (8192),
+        # win_len >= 2, and every valid entry advances by 1 token, read prev_windows[req, 1:]
+        # + conv_input[start] directly in Pallas without materializing a 37.7 MB gather.
+        can_direct_decode = (
+            slots == 1
+            and win_len >= 2
+            and channels % (8 * 1024) == 0
         )
+        if can_direct_decode:
+            all_step_one = jnp.all((flat_ends == 1) | (~valid))
+            return lax.cond(
+                num_valid[0] == 0,
+                lambda p: p,
+                lambda p: lax.cond(
+                    all_step_one,
+                    lambda p2: _pallas_ple_fused_write_decode(
+                        p2,
+                        prev_windows,
+                        conv_input,
+                        ctx_rows,
+                        order,
+                        flat_blocks,
+                        starts,
+                        num_valid,
+                        pages_per_block=pages_per_block,
+                        unique_blocks=unique_blocks,
+                    ),
+                    _general_write,
+                    p,
+                ),
+                pool,
+            )
+        return lax.cond(num_valid[0] == 0, lambda p: p, _general_write, pool)
 
     padded_elems = pages_needed * math.prod(pool.shape[1:])
     page_out_shape = (pages_needed, *pool.shape[1:])
