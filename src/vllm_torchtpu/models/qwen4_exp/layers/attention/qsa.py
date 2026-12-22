@@ -31,7 +31,10 @@ from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
-from vllm_torchtpu.models.qwen4_exp.adapter.qsa import qsa_attention
+from vllm_torchtpu.models.qwen4_exp.adapter.qsa import (
+    qsa_attention,
+    qsa_attention_with_rpa,
+)
 from vllm_torchtpu.models.qwen4_exp.layers.attention.layout import (
     QKVLayout,
     TensorLayout,
@@ -169,12 +172,28 @@ class Qwen4ExpQSA(nn.Module):
                 f"Qwen4ExpQSA does not yet accept packed KV layout {self.qkv_layout}."
             )
         k, v = kv
-        q2d = q.reshape(-1, self.num_heads * self.head_dim)
-        k2d = k.reshape(-1, self.num_kv_heads * self.head_dim)
-        v2d = v.reshape(-1, self.num_kv_heads * self.head_dim)
-        dense_out = dense_attn(q2d, k2d, v2d).view(-1, self.num_heads, self.head_dim)
-        if main_pool.numel() == 0:
-            return dense_out
+        use_fused_rpa = (
+            main_pool.numel() > 0
+            and main_pool.device.type != "cpu"
+            and main_pool.ndim == 5
+            and main_pool.dtype == torch.float8_e4m3fn
+            and tuple(main_pool.shape[2:]) == (1, 4, 256)
+            and self.num_kv_heads == 1
+            and self.head_dim == 256
+            and metadata is not None
+            and getattr(metadata, "request_distribution", None) is not None
+            and hasattr(dense_attn, "_k_scale_float")
+            and hasattr(dense_attn, "_v_scale_float")
+        )
+        if not use_fused_rpa:
+            q2d = q.reshape(-1, self.num_heads * self.head_dim)
+            k2d = k.reshape(-1, self.num_kv_heads * self.head_dim)
+            v2d = v.reshape(-1, self.num_kv_heads * self.head_dim)
+            dense_out = dense_attn(q2d, k2d, v2d).view(
+                -1, self.num_heads, self.head_dim
+            )
+            if main_pool.numel() == 0:
+                return dense_out
         assert metadata is not None and kv_scales is not None
         qk, _ = self.index_qk_proj(hidden_states)
         index_q, raw_keys = qk.split(
@@ -190,6 +209,32 @@ class Qwen4ExpQSA(nn.Module):
         pooled_cos_sin = cos_sin_cache[
             (positions - (self.compress_ratio - 1)).clamp(min=0)
         ]
+        if use_fused_rpa:
+            return qsa_attention_with_rpa(
+                q=q.reshape(-1, self.num_heads, self.head_dim),
+                k=k.reshape(-1, self.num_kv_heads, self.head_dim),
+                v=v.reshape(-1, self.num_kv_heads, self.head_dim),
+                index_q=index_q,
+                raw_keys=raw_keys,
+                positions=positions,
+                query_start_loc=metadata.query_start_loc,
+                seq_lens=metadata.seq_lens,
+                block_tables=metadata.block_tables,
+                request_distribution=metadata.request_distribution,
+                main_pool=main_pool,
+                index_pool=self.index_cache.kv_cache,
+                index_cos_sin=index_cos_sin,
+                pooled_cos_sin=pooled_cos_sin,
+                k_norm_weight=self.k_layernorm.weight,
+                kv_scales=kv_scales,
+                num_kv_heads=self.num_kv_heads,
+                compress_ratio=self.compress_ratio,
+                topk_blocks=self.topk_blocks,
+                scale=self.scaling,
+                norm_eps=self.norm_eps,
+                k_scale_float=float(getattr(dense_attn, "_k_scale_float")),
+                v_scale_float=float(getattr(dense_attn, "_v_scale_float")),
+            )
         return qsa_attention(
             q=q.reshape(-1, self.num_heads, self.head_dim),
             index_q=index_q,

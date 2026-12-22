@@ -74,6 +74,65 @@ def qsa_attention(
     return out
 
 
+def qsa_attention_with_rpa(
+    *,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    index_q: torch.Tensor,
+    raw_keys: torch.Tensor,
+    positions: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    seq_lens: torch.Tensor,
+    block_tables: torch.Tensor,
+    request_distribution: torch.Tensor,
+    main_pool: torch.Tensor,
+    index_pool: torch.Tensor,
+    index_cos_sin: torch.Tensor,
+    pooled_cos_sin: torch.Tensor,
+    k_norm_weight: torch.Tensor,
+    kv_scales: torch.Tensor,
+    num_kv_heads: int,
+    compress_ratio: int,
+    topk_blocks: int,
+    scale: float,
+    norm_eps: float,
+    k_scale_float: float,
+    v_scale_float: float,
+    token_batch: int = qsa_kernel.SPARSE_TOKEN_BATCH,
+) -> torch.Tensor:
+    """Runs fused dense-RPA/kv-update-only + sparse QSA and updates both pools in place."""
+    out, new_main_pool, new_index_pool = _qsa_rpa_op(
+        q,
+        k,
+        v,
+        index_q,
+        raw_keys,
+        positions.to(torch.int32),
+        query_start_loc.to(torch.int32),
+        seq_lens.to(torch.int32),
+        block_tables.to(torch.int32),
+        request_distribution.to(torch.int32),
+        main_pool,
+        index_pool,
+        index_cos_sin,
+        pooled_cos_sin,
+        k_norm_weight,
+        kv_scales,
+        num_kv_heads,
+        compress_ratio,
+        topk_blocks,
+        scale,
+        norm_eps,
+        k_scale_float,
+        v_scale_float,
+        token_batch,
+    )
+    main_pool.copy_(new_main_pool)
+    index_pool.copy_(new_index_pool)
+    return out
+
+
 @pallas.jax_op(
     hashed_op_name("pallas::qwen4_exp_qsa", qsa_kernel),
     donate_argnums=(9,),
@@ -151,3 +210,95 @@ def _(
     del main_pool, index_cos_sin, pooled_cos_sin, k_norm_weight, kv_scales
     del num_kv_heads, compress_ratio, topk_blocks, scale, norm_eps, token_batch
     return torch.empty_like(dense_out), torch.empty_like(index_pool)
+
+
+@pallas.jax_op(
+    hashed_op_name("pallas::qwen4_exp_qsa_rpa", qsa_kernel),
+    donate_argnums=(10, 11),
+)
+def _qsa_rpa_op(
+    q: jax.Array,
+    k: jax.Array,
+    v: jax.Array,
+    index_q: jax.Array,
+    raw_keys: jax.Array,
+    positions: jax.Array,
+    query_start_loc: jax.Array,
+    seq_lens: jax.Array,
+    block_tables: jax.Array,
+    request_distribution: jax.Array,
+    main_pool: jax.Array,
+    index_pool: jax.Array,
+    index_cos_sin: jax.Array,
+    pooled_cos_sin: jax.Array,
+    k_norm_weight: jax.Array,
+    kv_scales: jax.Array,
+    num_kv_heads: int,
+    compress_ratio: int,
+    topk_blocks: int,
+    scale: float,
+    norm_eps: float,
+    k_scale_float: float,
+    v_scale_float: float,
+    token_batch: int = qsa_kernel.SPARSE_TOKEN_BATCH,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    return qsa_kernel.qsa_attention_with_rpa(
+        q=q,
+        k=k,
+        v=v,
+        index_q=index_q,
+        raw_keys=raw_keys,
+        positions=positions,
+        query_start_loc=query_start_loc,
+        seq_lens=seq_lens,
+        block_tables=block_tables,
+        request_distribution=request_distribution,
+        main_pool=main_pool,
+        index_pool=index_pool,
+        index_cos_sin=index_cos_sin,
+        pooled_cos_sin=pooled_cos_sin,
+        k_norm_weight=k_norm_weight,
+        kv_scales=kv_scales,
+        num_kv_heads=num_kv_heads,
+        compress_ratio=compress_ratio,
+        topk_blocks=topk_blocks,
+        scale=scale,
+        norm_eps=norm_eps,
+        k_scale_float=k_scale_float,
+        v_scale_float=v_scale_float,
+        token_batch=token_batch,
+    )
+
+
+@_qsa_rpa_op.register_fake
+def _(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    index_q: torch.Tensor,
+    raw_keys: torch.Tensor,
+    positions: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    seq_lens: torch.Tensor,
+    block_tables: torch.Tensor,
+    request_distribution: torch.Tensor,
+    main_pool: torch.Tensor,
+    index_pool: torch.Tensor,
+    index_cos_sin: torch.Tensor,
+    pooled_cos_sin: torch.Tensor,
+    k_norm_weight: torch.Tensor,
+    kv_scales: torch.Tensor,
+    num_kv_heads: int,
+    compress_ratio: int,
+    topk_blocks: int,
+    scale: float,
+    norm_eps: float,
+    k_scale_float: float,
+    v_scale_float: float,
+    token_batch: int = qsa_kernel.SPARSE_TOKEN_BATCH,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    del k, v, index_q, raw_keys, positions, query_start_loc, seq_lens
+    del block_tables, request_distribution, index_cos_sin, pooled_cos_sin
+    del k_norm_weight, kv_scales, num_kv_heads, compress_ratio, topk_blocks
+    del scale, norm_eps, k_scale_float, v_scale_float, token_batch
+    return torch.empty_like(q), torch.empty_like(main_pool), torch.empty_like(index_pool)
