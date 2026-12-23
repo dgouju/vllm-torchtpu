@@ -399,6 +399,150 @@ def _update_index_pool(
     return _write_index_rows(index_pool, write_slots, raw_keys, pooled, num_kv_heads)
 
 
+def _pallas_write_compact_pooled_keys(
+    pool: jax.Array,
+    *,
+    page: jax.Array,
+    blk_in_page: jax.Array,
+    is_pooled: jax.Array,
+    pooled_fp8: jax.Array,
+) -> jax.Array:
+    """In-place Pallas DMA mirror of compact BF16-HI pooled keys into heads 2 & 3 (rows 0..63).
+
+    Coalesces all updates per touched page into a single 64 KiB read + 64 KiB write
+    with explicit ``input_output_aliases`` so XLA CopyInsertion never inserts 761 MiB
+    full-pool copies across multi-layer graphs.
+    """
+    num_tokens = page.shape[0]
+    if num_tokens == 0:
+        return pool
+    t_pad = ((num_tokens + 7) // 8) * 8
+    n_blks = t_pad // 8
+
+    row64 = (blk_in_page & 63).astype(jnp.int32)
+    col_half = (blk_in_page >> 6).astype(jnp.int32)
+    sort_key = jnp.where(
+        is_pooled,
+        (page.astype(jnp.int32) << 8) | (col_half << 7) | row64,
+        jnp.int32(0x7FFFFFFF),
+    )
+    order = jnp.argsort(sort_key)
+    n_valid = jnp.sum(is_pooled).astype(jnp.int32).reshape(1)
+
+    s_page = page[order].astype(jnp.int32)
+    s_row = row64[order].astype(jnp.int32)
+    s_half = col_half[order].astype(jnp.int32)
+    s_keys = pooled_fp8[order].astype(jnp.bfloat16)
+    if t_pad > num_tokens:
+        pad = t_pad - num_tokens
+        s_page = jnp.pad(s_page, (0, pad))
+        s_row = jnp.pad(s_row, (0, pad))
+        s_half = jnp.pad(s_half, (0, pad))
+        s_keys = jnp.pad(s_keys, ((0, pad), (0, 0)))
+    s_keys_blk = s_keys.reshape(n_blks, 8, 128)
+
+    def kernel(
+        n_valid_ref,
+        s_page_ref,
+        s_row_ref,
+        s_half_ref,
+        pool_in_hbm_ref,
+        s_keys_vmem_ref,
+        pool_out_hbm_ref,
+        pg_vmem_ref,
+        sem,
+    ):
+        nv = n_valid_ref[0]
+        iota_8 = jax.lax.broadcasted_iota(jnp.int32, (8, 128), 0)
+        row_iota_8 = jax.lax.broadcasted_iota(jnp.int32, (8, 256), 0)
+        col_half_256 = jax.lax.broadcasted_iota(jnp.int32, (8, 256), 1) >> 7
+        pg_u32_ref = pg_vmem_ref.bitcast(jnp.uint32).reshape(8, 8, 256)
+
+        def flush_page(pg):
+            pltpu.make_async_copy(
+                pg_vmem_ref, pool_out_hbm_ref.at[pg, pl.ds(0, 64)], sem.at[0]
+            ).start()
+            pltpu.make_async_copy(
+                pg_vmem_ref, pool_out_hbm_ref.at[pg, pl.ds(0, 64)], sem.at[0]
+            ).wait()
+
+        def load_page(pg):
+            pltpu.make_async_copy(
+                pool_in_hbm_ref.at[pg, pl.ds(0, 64)], pg_vmem_ref, sem.at[0]
+            ).start()
+            pltpu.make_async_copy(
+                pool_in_hbm_ref.at[pg, pl.ds(0, 64)], pg_vmem_ref, sem.at[0]
+            ).wait()
+
+        def body(i, cur_pg):
+            pg = s_page_ref[i]
+
+            @pl.when(pg != cur_pg)
+            def _switch():
+                @pl.when(cur_pg >= 0)
+                def _flush():
+                    flush_page(cur_pg)
+
+                load_page(pg)
+
+            blk_i = i >> 3
+            sub_i = i & 7
+            # fp8_e4m3fn -> float32 has exact 0 low-16 bits, matching bf16 in bits [31:16].
+            k_blk_f32 = s_keys_vmem_ref[blk_i].astype(jnp.float32)
+            k_row_f32 = jnp.sum(
+                jnp.where(iota_8 == sub_i, k_blk_f32, 0.0), axis=0, keepdims=True
+            )
+            k_8x128_u32 = pltpu.bitcast(
+                jnp.broadcast_to(k_row_f32, (8, 128)), jnp.uint32
+            )
+            k_256_u32 = jnp.concatenate([k_8x128_u32, k_8x128_u32], axis=1)
+
+            r = s_row_ref[i]
+            r_blk = r >> 3
+            r_sub = r & 7
+            half = s_half_ref[i]
+
+            old_blk = pg_u32_ref[r_blk]
+            upd_mask = (row_iota_8 == r_sub) & (col_half_256 == half)
+            pg_u32_ref[r_blk] = jnp.where(
+                upd_mask, (old_blk & jnp.uint32(0x0000FFFF)) | k_256_u32, old_blk
+            )
+            return pg
+
+        @pl.when(nv > 0)
+        def _run():
+            last_pg = lax.fori_loop(0, nv, body, jnp.int32(-1))
+
+            @pl.when(last_pg >= 0)
+            def _flush_last():
+                flush_page(last_pg)
+
+    return pl.pallas_call(
+        kernel,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=4,
+            in_specs=[
+                pl.BlockSpec(memory_space=pltpu.HBM),
+                pl.BlockSpec((n_blks, 8, 128), lambda *_: (0, 0, 0)),
+            ],
+            out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
+            grid=(1,),
+            scratch_shapes=[
+                pltpu.VMEM((64, 1, 4, 256), jnp.float8_e4m3fn),
+                pltpu.SemaphoreType.DMA((1,)),
+            ],
+        ),
+        input_output_aliases={4: 0},
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("arbitrary",),
+            disable_bounds_checks=True,
+            disable_semaphore_checks=True,
+        ),
+        out_shape=jax.ShapeDtypeStruct(pool.shape, pool.dtype),
+        name=f"qsa_write_compact_t{num_tokens}",
+    )(n_valid, s_page, s_row, s_half, pool, s_keys_blk)
+
+
 def _write_index_rows_compact(
     pool: jax.Array,
     *,
@@ -410,95 +554,34 @@ def _write_index_rows_compact(
     raw_keys: jax.Array,
     pooled: jax.Array,
 ) -> jax.Array:
-    """In-place whole-row scatter preserving native [..., 1, 4, 256] TPU tiling.
+    """In-place whole-row scatter + Pallas DMA compact mirror preserving native TPU tiling.
 
-    Updates head=0 (raw keys) and head=1 (original pooled keys) at raw_slots,
-    and mirrors fp8-rounded bf16 pooled keys into unused heads 2 & 3 of rows
-    0..63 (two split passes for col_half 0 and 1 so intra-chunk rows never
-    collide). Out-of-bounds sentinel + mode='drop' skips invalid tokens cleanly
-    with zero 761 MB layout repacking.
+    Pass 1 updates head=0 (raw keys) and head=1 (original pooled keys) at raw_slots.
+    Pass 2 uses an in-place Pallas DMA kernel (input_output_aliases) to mirror
+    fp8-rounded bf16 pooled keys into unused heads 2 & 3 of rows 0..63 without any
+    lax.cond gather+scatter that could trigger 761 MiB XLA CopyInsertion copies.
     """
     page_tokens = pool.shape[1]  # 512
     safe_pos = jnp.clip(positions, 0, index_rows.max_tokens - 1)
     page = index_rows.tables[request, safe_pos // page_tokens]
     raw_slots = page * page_tokens + (safe_pos % page_tokens)
 
-    raw_fp8 = jnp.clip(raw_keys, -_FP8_MAX, _FP8_MAX).astype(jnp.float8_e4m3fn)
-    pooled_fp8 = jnp.clip(pooled, -_FP8_MAX, _FP8_MAX).astype(jnp.float8_e4m3fn)
-
-    bf16_u16 = lax.bitcast_convert_type(pooled_fp8.astype(jnp.bfloat16), jnp.uint16)
-    lo_fp8 = lax.bitcast_convert_type(
-        (bf16_u16 & jnp.uint16(0xFF)).astype(jnp.uint8), jnp.float8_e4m3fn
-    )
-    hi_fp8 = lax.bitcast_convert_type(
-        (bf16_u16 >> jnp.uint16(8)).astype(jnp.uint8), jnp.float8_e4m3fn
-    )
-
-    is_pooled = valid & is_block_end
-    blk_in_page = (safe_pos % page_tokens) >> 2  # 0..127
-    compact_row = page * page_tokens + (blk_in_page & 63)
-    col_half = blk_in_page >> 6  # 0 or 1
-
     # Pass 1: fast whole-row write for head=0 (raw) & head=1 (orig pooled),
-    # identical to _write_index_rows (zero read-modify-write gather overhead!).
-    # Safe for causal sequences because for every row r in 0..63, its compact
-    # pooled blocks arrive strictly later (at pos = 4*r + 3 and 256 + 4*r + 3).
+    # identical to _write_index_rows (zero read-modify-write gather overhead).
     write_slots = jnp.where(valid, raw_slots, 0)
     orig_pooled = jnp.where(is_block_end[:, None], pooled, 0)
     pool = _write_index_rows(pool, write_slots, raw_keys, orig_pooled, 1)
 
-    flat = pool.reshape(-1, 1, 4, 256)
-    oob = jnp.int32(flat.shape[0])
-
-    # Pass 2: compact mirror in heads 2 & 3 (rows 0..63).
-    # Two tokens on the same page can only collide on (blk_in_page & 63) if they
-    # are >= 256 tokens apart; so for all decode/verify buckets (T <= 256), a
-    # single pass handles both col_half == 0 and col_half == 1 collision-free!
-    if positions.shape[0] <= 256:
-        def _write_compact_single(f):
-            old_c = f[compact_row]
-            is_h0 = (col_half == 0)[:, None]
-            lo_lo = jnp.where(is_h0, lo_fp8, old_c[:, 0, 2, :128])
-            lo_hi = jnp.where(is_h0, old_c[:, 0, 2, 128:256], lo_fp8)
-            hi_lo = jnp.where(is_h0, hi_fp8, old_c[:, 0, 3, :128])
-            hi_hi = jnp.where(is_h0, old_c[:, 0, 3, 128:256], hi_fp8)
-            nc_h2 = jnp.concatenate([lo_lo, lo_hi], axis=1)
-            nc_h3 = jnp.concatenate([hi_lo, hi_hi], axis=1)
-            new_c = jnp.stack(
-                [old_c[:, 0, 0, :], old_c[:, 0, 1, :], nc_h2, nc_h3], axis=1
-            )[:, None, :, :]
-            return f.at[jnp.where(is_pooled, compact_row, oob)].set(new_c, mode="drop")
-
-        flat = lax.cond(jnp.any(is_pooled), _write_compact_single, lambda f: f, flat)
-    else:
-        # Pass 2a: col_half == 0 (blocks 0..63 -> cols 0..127 of heads 2,3).
-        m0 = is_pooled & (col_half == 0)
-
-        def _write_c0(f):
-            old0 = f[compact_row]
-            n0_h2 = old0[:, 0, 2, :].at[:, :128].set(lo_fp8)
-            n0_h3 = old0[:, 0, 3, :].at[:, :128].set(hi_fp8)
-            new0 = jnp.stack(
-                [old0[:, 0, 0, :], old0[:, 0, 1, :], n0_h2, n0_h3], axis=1
-            )[:, None, :, :]
-            return f.at[jnp.where(m0, compact_row, oob)].set(new0, mode="drop")
-
-        flat = lax.cond(jnp.any(m0), _write_c0, lambda f: f, flat)
-
-        # Pass 2b: col_half == 1 (blocks 64..127 -> cols 128..255 of heads 2,3).
-        m1 = is_pooled & (col_half == 1)
-
-        def _write_c1(f):
-            old1 = f[compact_row]
-            n1_h2 = old1[:, 0, 2, :].at[:, 128:256].set(lo_fp8)
-            n1_h3 = old1[:, 0, 3, :].at[:, 128:256].set(hi_fp8)
-            new1 = jnp.stack(
-                [old1[:, 0, 0, :], old1[:, 0, 1, :], n1_h2, n1_h3], axis=1
-            )[:, None, :, :]
-            return f.at[jnp.where(m1, compact_row, oob)].set(new1, mode="drop")
-
-        flat = lax.cond(jnp.any(m1), _write_c1, lambda f: f, flat)
-    return flat.reshape(pool.shape)
+    # Pass 2: in-place Pallas DMA compact mirror in heads 2 & 3 (rows 0..63).
+    pooled_fp8 = jnp.clip(pooled, -_FP8_MAX, _FP8_MAX).astype(jnp.float8_e4m3fn)
+    blk_in_page = (safe_pos % page_tokens) >> 2  # 0..127
+    return _pallas_write_compact_pooled_keys(
+        pool,
+        page=page,
+        blk_in_page=blk_in_page,
+        is_pooled=valid & is_block_end,
+        pooled_fp8=pooled_fp8,
+    )
 
 
 def _can_use_pallas_qsa_decode(

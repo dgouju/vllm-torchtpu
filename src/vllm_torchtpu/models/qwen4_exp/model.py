@@ -331,6 +331,7 @@ class Qwen4ExpModel(nn.Module):
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
+        self.prefix = prefix or "backbone"
         config = cast("Qwen4ExpTextConfig", vllm_config.model_config.hf_text_config)
         self.hc_count = config.hc_count
         self.sequence_parallel = vllm_config.parallel_config.enable_hc_sp
