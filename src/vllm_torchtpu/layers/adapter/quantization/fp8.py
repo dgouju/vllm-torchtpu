@@ -218,8 +218,15 @@ def _dequantize_fp8_linear(
     return weight_f
 
 
+def _is_mtp_prefix(prefix: str) -> bool:
+    """Whether `prefix` belongs to a Multi-Token Prediction (MTP) draft module."""
+    return prefix.startswith("mtp.") or ".mtp." in prefix
+
+
 def _get_moe_quant_config(
     log_prefix: str,
+    *,
+    layer_prefix: str = "",
 ) -> tuple[str, torch.dtype, int | None]:
     """Parse MoE quantization env vars and return (dtype_name, dtype, block_size)."""
     if desired_quant_dtype_from_env := envs.MOE_REQUANTIZE_WEIGHT_DTYPE:
@@ -233,15 +240,33 @@ def _get_moe_quant_config(
             int(requant_block_size_from_env) if requant_block_size_from_env else None
         )
 
+    if (
+        _is_mtp_prefix(layer_prefix)
+        and not envs.VLLM_TPU_MOE_REQUANT_MTP
+        and desired_quant_dtype not in ("float8_e4m3fn", "int8")
+    ):
+        logger.info_once(
+            "[MoE requantization]: keeping MTP draft MoE (%s) in float8_e4m3fn "
+            "(set VLLM_TPU_MOE_REQUANT_MTP=1 to requantize).",
+            layer_prefix,
+        )
+        return "float8_e4m3fn", torch.float8_e4m3fn, None
+
     requant_dtype = _MOE_REQUANT_WEIGHT_DTYPES.get(desired_quant_dtype)
-    # MoE-only target, so not in `_MOE_REQUANT_WEIGHT_DTYPES` (which also
-    # gates dense linears).
-    if fp4 := fp4_moe_requant.resolve_fp4_dtype(desired_quant_dtype):
+    # MoE-only sub-byte targets, kept outside `_MOE_REQUANT_WEIGHT_DTYPES`
+    # (which also gates dense linears).
+    if desired_quant_dtype == "int4":
+        requant_dtype = torch.int8
+    elif fp4 := fp4_moe_requant.resolve_fp4_dtype(desired_quant_dtype):
         desired_quant_dtype, requant_dtype = fp4
     if requant_dtype is None:
         supported = ", ".join(
             sorted(
-                {*_MOE_REQUANT_WEIGHT_DTYPES, *fp4_moe_requant.FP4_WEIGHT_DTYPE_ALIASES}
+                {
+                    *_MOE_REQUANT_WEIGHT_DTYPES,
+                    *fp4_moe_requant.FP4_WEIGHT_DTYPE_ALIASES,
+                    "int4",
+                }
             )
         )
         raise ValueError(
@@ -392,6 +417,41 @@ def _process_fp8_linear_weights(
     return weight.contiguous(), weight_scale, desired_quant_dtype, requant_block_size
 
 
+_load_int4_carrier_op: Any | None = None
+
+
+def _load_kmajor_int4_as_fp4_carrier(q_i8: torch.Tensor) -> torch.Tensor:
+    """Pack signed INT4 values in `q_i8` [E, K, N] ([-8, 7]) into a
+    `torch.float4_e2m1fn_x2` carrier [E, K, N // 2] with exact 2's-complement
+    nibble bits for zero-copy in-kernel `Ref.bitcast(jnp.int4)`."""
+    if q_i8.device.type == "cpu":
+        low = q_i8[..., 0::2].to(torch.uint8) & 0x0F
+        high = (q_i8[..., 1::2].to(torch.uint8) & 0x0F) << 4
+        return (low | high).contiguous().view(torch.float4_e2m1fn_x2)
+    global _load_int4_carrier_op
+    if _load_int4_carrier_op is None:
+        import jax
+        import jax.numpy as jnp
+        from torch.tpu import pallas
+
+        def _to_f4_carrier(x):
+            return jax.lax.bitcast_convert_type(
+                x.astype(jnp.int4), jnp.float4_e2m1fn
+            )
+
+        _to_f4_carrier.__annotations__ = {"x": jax.Array, "return": jax.Array}
+        op = pallas.jax_op("pallas::load_kmajor_int4_carrier", _to_f4_carrier)
+        op.register_fake(
+            lambda x: torch.empty(
+                (*x.shape[:-1], x.shape[-1] // 2),
+                dtype=torch.float4_e2m1fn_x2,
+                device=x.device,
+            )
+        )
+        _load_int4_carrier_op = op
+    return _load_int4_carrier_op(q_i8)
+
+
 def _quantize_and_format_single_moe_weight(
     w: torch.Tensor,
     *,
@@ -399,6 +459,9 @@ def _quantize_and_format_single_moe_weight(
     quant_dtype: torch.dtype,
     block_size: int | None,
     activation: str = "",
+    desired_quant_dtype: str = "float8_e4m3fn",
+    use_fp4_carrier: bool = False,
+    _defer_fp4_carrier: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantize a float32 MoE weight tensor to the requant dtype and format it
     for the GMM kernel.
@@ -429,16 +492,91 @@ def _quantize_and_format_single_moe_weight(
             w = torch.cat([w, pad_w], dim=2).contiguous()
 
     if block_size is not None and w.shape[-1] % block_size != 0:
-        raise ValueError(
-            f"Unsupported MoE quantization: {name} contracting "
-            f"dimension {w.shape[-1]} is not divisible by "
-            f"block_size={block_size}."
+        if name != "w2":
+            raise ValueError(
+                f"Unsupported MoE quantization: {name} contracting "
+                f"dimension {w.shape[-1]} is not divisible by "
+                f"block_size={block_size}."
+            )
+        logger.info_once(
+            "[MoE requantization]: w2 contracting dimension %d is not divisible "
+            "by block size %d; using one scale block over the whole width.",
+            w.shape[-1],
+            block_size,
         )
+        block_size = None
 
     if fp4_moe_requant.is_fp4(quant_dtype):
         return fp4_moe_requant.quantize_fp4_moe_weight_kmajor(
             w, name=name, block_size=block_size
         )
+
+    if desired_quant_dtype == "int4":
+        eff_block = block_size or w.shape[-1]
+        if w.shape[-1] % 8 != 0:
+            raise ValueError(
+                "INT4 packing requires contracting dim divisible by 8, "
+                f"got {w.shape[-1]}"
+            )
+        num_blocks = w.shape[-1] // eff_block
+        blocked = w.reshape(w.shape[0], w.shape[1], num_blocks, eff_block)
+        abs_max = blocked.abs().amax(dim=-1, keepdim=True)
+        if envs.MOE_REQUANTIZE_INT4_CLIP_SEARCH:
+            clip_grid = (0.55, 0.65, 0.72, 0.78, 0.84, 0.90, 0.95, 1.0)
+            best_ratio = torch.ones_like(abs_max)
+            for e0 in range(0, blocked.shape[0], 32):
+                sub = blocked[e0 : e0 + 32]
+                a = abs_max[e0 : e0 + 32]
+                best_err = None
+                best_r = None
+                for ratio in clip_grid:
+                    cand_s = a * (ratio / 7.0)
+                    cand_inv = torch.where(
+                        cand_s == 0, torch.zeros_like(cand_s), 1.0 / cand_s
+                    )
+                    err = (
+                        (
+                            torch.clamp(torch.round(sub * cand_inv), -8.0, 7.0)
+                            * cand_s
+                            - sub
+                        )
+                        .square()
+                        .sum(dim=-1, keepdim=True)
+                    )
+                    if best_err is None:
+                        best_err = err
+                        best_r = torch.full_like(a, ratio)
+                    else:
+                        take = err < best_err
+                        best_r = torch.where(take, torch.full_like(a, ratio), best_r)
+                        best_err = torch.where(take, err, best_err)
+                best_ratio[e0 : e0 + 32] = best_r
+            abs_max = abs_max * best_ratio
+            logger.info_once(
+                "[MoE requantization]: INT4 MSE clip search (%s): eff_block=%d, "
+                "mean clip ratio %.3f",
+                name,
+                eff_block,
+                float(best_ratio.mean()),
+            )
+        scale = (abs_max / 7.0).to(torch.float32)
+        scale_inv = torch.where(scale == 0, torch.zeros_like(scale), 1.0 / scale)
+        q_s4 = torch.clamp(torch.round(blocked * scale_inv), -8.0, 7.0).to(torch.int32)
+        q_kmajor = q_s4.reshape(w.shape).transpose(1, 2).contiguous()  # [E, K, N]
+        s = scale.squeeze(-1).transpose(1, 2).contiguous().to(torch.float32)
+        if use_fp4_carrier or envs.TPU_USE_ROUTING_MOE:
+            q_i8 = fresh_buffer(q_kmajor.to(torch.int8))
+            if _defer_fp4_carrier:
+                return q_i8, fresh_buffer(s.unsqueeze(2))
+            return _load_kmajor_int4_as_fp4_carrier(q_i8), fresh_buffer(s.unsqueeze(2))
+        q_u4 = (q_kmajor & 0xF).reshape(
+            q_kmajor.shape[0], q_kmajor.shape[1] // 8, 8, q_kmajor.shape[2]
+        )
+        shifts = torch.arange(0, 32, 4, dtype=torch.int32, device=w.device).view(
+            1, 1, 8, 1
+        )
+        w_packed = (q_u4 << shifts).sum(dim=2, dtype=torch.int32).contiguous()
+        return fresh_buffer(w_packed), fresh_buffer(s.unsqueeze(2))
 
     w, w_scale = quantize_tensor(
         w, quant_dtype=quant_dtype, axis=-1, block_size=block_size
@@ -489,7 +627,18 @@ def _requantize_expert_chunks(
         )
         if zero_padding is not None:
             zero_padding(fp32)
-        w, w_scale = _quantize_and_format_single_moe_weight(fp32, **format_kwargs)
+        defer_int4_carrier = (
+            format_kwargs.get("desired_quant_dtype") == "int4"
+            and (
+                format_kwargs.get("use_fp4_carrier", False)
+                or envs.TPU_USE_ROUTING_MOE
+            )
+        )
+        w, w_scale = _quantize_and_format_single_moe_weight(
+            fp32,
+            _defer_fp4_carrier=defer_int4_carrier,
+            **format_kwargs,
+        )
         del fp32
         if per_chunk < num_experts and w.device.type == "tpu":
             synchronize_tensors([w] if w_scale is None else [w, w_scale])
@@ -502,6 +651,10 @@ def _requantize_expert_chunks(
         w_scale = None if scales[0] is None else torch.cat(scales, dim=0)
     if fp4_moe_requant.is_fp4(format_kwargs["quant_dtype"]):
         w = unpack_packed_fp4_kmajor_torch(w)
+    elif format_kwargs.get("desired_quant_dtype") == "int4" and (
+        format_kwargs.get("use_fp4_carrier", False) or envs.TPU_USE_ROUTING_MOE
+    ):
+        w = _load_kmajor_int4_as_fp4_carrier(w)
     return w, w_scale
 
 
@@ -540,6 +693,8 @@ def _process_fp8_moe_weights(
     *,
     weight_block_size: tuple[int, int] | None = None,
     activation: str,
+    layer_prefix: str = "",
+    use_fp4_carrier: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, str, int | None]:
     """Dequantize and requantize FP8 MoE weights for the TPU GMM kernel.
 
@@ -547,7 +702,8 @@ def _process_fp8_moe_weights(
              requant_dtype_name, requant_block_size).
     """
     desired_quant_dtype, requant_dtype, requant_block_size = _get_moe_quant_config(
-        "[MoE requantization]: re-quantizing MoE weights"
+        "[MoE requantization]: re-quantizing MoE weights",
+        layer_prefix=layer_prefix,
     )
 
     # Dequantize from checkpoint FP8 to float32
@@ -646,6 +802,8 @@ def _process_fp8_moe_weights(
         quant_dtype=requant_dtype,
         block_size=requant_block_size,
         activation=activation,
+        desired_quant_dtype=desired_quant_dtype,
+        use_fp4_carrier=use_fp4_carrier,
     )
     if layer.w13_weight.device.type == "tpu":
         # The checkpoint w13 and its scale are dead once the requantized pair
@@ -663,6 +821,8 @@ def _process_fp8_moe_weights(
         quant_dtype=requant_dtype,
         block_size=requant_block_size,
         activation=activation,
+        desired_quant_dtype=desired_quant_dtype,
+        use_fp4_carrier=use_fp4_carrier,
     )
 
     assert w13_scale is not None and w2_scale is not None
@@ -673,14 +833,17 @@ def _quantize_bf16_moe_weights(
     layer: TpuRoutedExperts,
     *,
     activation: str,
+    layer_prefix: str = "",
+    use_fp4_carrier: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, str, int | None]:
-    """Quantize BF16 MoE weights to FP8 for the TPU GMM kernel.
+    """Quantize BF16 MoE weights to FP8/INT8/INT4 for the TPU GMM/routing_moe kernel.
 
     Same output format as _process_fp8_moe_weights but starts from BF16
     weights instead of dequantizing from FP8 first.
     """
     desired_quant_dtype, requant_dtype, requant_block_size = _get_moe_quant_config(
-        "[MoE online FP8]: quantizing BF16 MoE weights"
+        "[MoE online quant]: quantizing BF16 MoE weights",
+        layer_prefix=layer_prefix,
     )
 
     def to_fp32(w: torch.Tensor, _scale: torch.Tensor | None) -> torch.Tensor:
@@ -695,7 +858,12 @@ def _quantize_bf16_moe_weights(
         quant_dtype=requant_dtype,
         block_size=requant_block_size,
         activation=activation,
+        desired_quant_dtype=desired_quant_dtype,
+        use_fp4_carrier=use_fp4_carrier,
     )
+    if layer.w13_weight.device.type == "tpu":
+        synchronize_tensors([w13] if w13_scale is None else [w13, w13_scale])
+        layer.w13_weight = torch.nn.Parameter(w13, requires_grad=False)
     w2, w2_scale = _requantize_expert_chunks(
         layer.w2_weight.data,
         None,
@@ -705,6 +873,8 @@ def _quantize_bf16_moe_weights(
         quant_dtype=requant_dtype,
         block_size=requant_block_size,
         activation=activation,
+        desired_quant_dtype=desired_quant_dtype,
+        use_fp4_carrier=use_fp4_carrier,
     )
 
     assert w13_scale is not None and w2_scale is not None
@@ -798,7 +968,7 @@ class VllmFp8Config(Fp8Config, VllmQuantConfig):
 
                 return VllmUnquantizedConfig.get_quant_method(self, layer, prefix)
             moe_config = self.get_moe_config(layer)
-            return VllmFp8MoEMethodTPU(self, moe_config)
+            return VllmFp8MoEMethodTPU(self, moe_config, prefix=prefix)
 
         if isinstance(layer, LinearBase):
             if is_layer_skipped(
@@ -833,14 +1003,18 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
 
     _use_adaptive_fused_moe: bool = False
     _adaptive_fused_moe_op: torch.library.CustomOpDef | None = None
+    _use_routing_moe_layout: bool = False
 
     def __init__(
         self,
         quant_config: Fp8Config,
         moe_config,
         weight_scale_name: Literal["weight_scale", "weight_scale_inv"] | None = None,
+        prefix: str = "",
     ):
         FusedMoEMethodBase.__init__(self, moe_config)
+        self.prefix = prefix
+        self._use_routing_moe_layout = False
         self.quant_config = quant_config
         self.weight_block_size = quant_config.weight_block_size
         self.block_quant = self.weight_block_size is not None
@@ -1050,6 +1224,35 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
     def uses_meta_device(self) -> bool:  # pyrefly: ignore[bad-override]
         return getattr(self, "_dummy_load", False) and not envs.TPU_EXPERT_PLACEMENT
 
+    def enable_routing_moe_weight_carrier(self) -> None:
+        self._use_routing_moe_layout = True
+
+    @property
+    def routing_moe_scale_ndim(self) -> int | None:
+        return 4
+
+    @property
+    def routing_moe_weight_quant_dtype(self) -> str | None:
+        if not self._use_routing_moe_layout:
+            return None
+        desired, _, _ = _get_moe_quant_config(
+            "[MoE routing_moe]", layer_prefix=self.prefix
+        )
+        if desired == "int4":
+            return "int4"
+        return None
+
+    @property
+    def routing_moe_acc_dtype(self) -> str | None:
+        if not self._use_routing_moe_layout:
+            return None
+        desired, _, _ = _get_moe_quant_config(
+            "[MoE routing_moe]", layer_prefix=self.prefix
+        )
+        if desired in ("int8", "int4"):
+            return "float32"
+        return None
+
     @property
     def is_monolithic(self) -> bool:
         return True
@@ -1097,6 +1300,8 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
                     layer,
                     weight_block_size=weight_block_size,
                     activation=activation_str,
+                    layer_prefix=self.prefix,
+                    use_fp4_carrier=self._use_routing_moe_layout,
                 )
             )
         else:
@@ -1104,6 +1309,8 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
                 _quantize_bf16_moe_weights(
                     layer,
                     activation=activation_str,
+                    layer_prefix=self.prefix,
+                    use_fp4_carrier=self._use_routing_moe_layout,
                 )
             )
 
@@ -1148,6 +1355,8 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
         )
         if layer.moe_config.moe_parallel_config.use_ep:
             moe_routing.validate_linear_ep_placement(layer)
+        if self._use_routing_moe_layout:
+            return
         moe_routing.register_experts_start_buffer(layer, device=layer.w13_weight.device)
         is_fp4 = fp4_moe_requant.is_fp4(layer.w13_weight.dtype)
         if self._use_adaptive_fused_moe:

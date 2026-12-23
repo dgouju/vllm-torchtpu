@@ -68,6 +68,7 @@ from vllm_torchtpu.layers.adapter.pipelined_fused_moe import (
     enable_pipelined_collective_and_compute,
     pipelined_fused_moe_gmm,
 )
+import vllm_torchtpu.envs as envs
 from vllm_torchtpu.layers.adapter.quantization.configs import (
     VllmQuantConfig,
     should_quantize_on_load,
@@ -223,19 +224,22 @@ class VllmUnquantizedConfig(QuantizationConfig, VllmQuantConfig):
         if isinstance(layer, RoutedExperts):
             # For MoE layers, use our custom TPU implementation
             moe_config = self.get_moe_config(layer)
-            if should_quantize_on_load(prefix):
+            is_mtp = prefix.startswith("mtp.") or ".mtp." in prefix
+            if should_quantize_on_load(prefix) and (
+                not is_mtp or envs.VLLM_TPU_MOE_REQUANT_MTP
+            ):
                 if moe_config.has_bias:
                     raise NotImplementedError(
                         f"QUANTIZE_ON_LOAD_PREFIXES matched {prefix}, but FP8 MoE "
                         "on-load quantization does not support expert bias"
                     )
                 # BF16 experts are quantized to the MOE_REQUANTIZE_* format
-                # (per-channel FP8 by default) after loading.
+                # (per-channel FP8 by default, or int8/int4 on v6e) after loading.
                 fp8_config = VllmFp8Config(
                     is_checkpoint_fp8_serialized=False,
                     activation_scheme="dynamic",
                 )
-                return VllmFp8MoEMethodTPU(fp8_config, moe_config)
+                return VllmFp8MoEMethodTPU(fp8_config, moe_config, prefix=prefix)
             return VllmUnquantizedFusedMoEMethod(moe_config)
 
         if isinstance(layer, Attention):

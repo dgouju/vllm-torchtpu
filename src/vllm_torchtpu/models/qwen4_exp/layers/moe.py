@@ -41,6 +41,7 @@ from vllm_torchtpu.models.qwen4_exp.distributed.sequence_parallel import (
     tp_rank_buffer,
 )
 from vllm_torchtpu.models.qwen4_exp.ops.token_padding import zero_padded_rows
+from vllm_torchtpu.routing_moe_contract import RoutingMoEQuantMethod
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -53,6 +54,8 @@ def _resolve_scale_ndim(quant_method: object) -> int | None:
     """Returns the runtime scale rank for supported MoE quant methods."""
     if isinstance(quant_method, UnquantizedFusedMoEMethod):
         return None
+    if isinstance(quant_method, RoutingMoEQuantMethod):
+        return quant_method.routing_moe_scale_ndim
     if isinstance(quant_method, Fp8MoEMethod):
         return 4
     raise NotImplementedError(
@@ -150,6 +153,13 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
         # Want to avoid build pattern but because the kernel relies on mesh and
         # mesh is built during model loading time, the kernel cannot be
         # registered at module level like other local only kernels.
+        quant_method = experts.quant_method
+        weight_quant_dtype: str | None = None
+        acc_dtype: str | None = None
+        if isinstance(quant_method, RoutingMoEQuantMethod):
+            quant_method.enable_routing_moe_weight_carrier()
+            weight_quant_dtype = quant_method.routing_moe_weight_quant_dtype
+            acc_dtype = quant_method.routing_moe_acc_dtype
         self._moe, self._moe_output_complete = build_moe(
             mesh=mesh,
             ep_axis=ep_axis,
@@ -158,6 +168,8 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
             sequence_parallel=sequence_parallel,
             scale_ndim=self._scale_ndim,
             remote_scatter=remote_scatter,
+            weight_quant_dtype=weight_quant_dtype,
+            acc_dtype=acc_dtype,
         )
         # When HC-SP is active, also build the replicated MoE op sharing the
         # exact same w1/w2 weights so decode buckets can run without SP collectives.
@@ -170,6 +182,8 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
                 sequence_parallel=False,
                 scale_ndim=self._scale_ndim,
                 remote_scatter=False,
+                weight_quant_dtype=weight_quant_dtype,
+                acc_dtype=acc_dtype,
             )
         else:
             self._moe_replicated = self._moe
